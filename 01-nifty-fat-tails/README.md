@@ -11,6 +11,7 @@ read the results without running it.
 - The cause: volatility clusters. Big moves follow big moves. A blend of a calm and a stormy normal distribution has fat tails.
 - After the volatility adjustment, some jumps remain. Two of them are election-result days.
 - Tails get thinner when days add up to months, but slowly. The tail exponent is near 3, as for the S&P 500.
+- Three tests from Taleb: the same days in random order, the share of the biggest day in the kurtosis, and the average size of the days beyond kσ.
 - The cost: a normal 99.9% Value at Risk fails 7.6 times as often as it promises.
 
 ## Data
@@ -32,6 +33,7 @@ python -m venv .venv && .venv/bin/pip install -r requirements.txt
 ```
 
 ## References
+- Taleb (2020; 3rd ed. 2025), *Statistical Consequences of Fat Tails*, arXiv 2001.10488.
 - Cont (2001), "Empirical properties of asset returns: stylized facts and statistical issues", *Quantitative Finance* 1(2).
 - Pan and Sinha (2008), "Inverse cubic law of index fluctuation distribution in Indian markets", *Physica A* 387.
 - Gopikrishnan, Meyer, Amaral and Stanley (1998), "Inverse cubic law for the distribution of stock price variations", *EPJ B* 3.
