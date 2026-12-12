@@ -1,0 +1,17 @@
+{
+ "note": "Approved inputs for results/published_nse.json. Change by hand, on purpose, when the channel approves new data.",
+ "nifty": {
+  "sha256": "226392d21c55151203fc036a824a1338109eb033b489819a4694c042d4f1b195",
+  "start": "1995-11-03",
+  "end": "2026-06-30",
+  "closes": 7624,
+  "description": "NIFTY 50 price index, daily closes, 3 Nov 1995 to 30 Jun 2026 (official NSE closes)"
+ },
+ "spx": {
+  "sha256": "315df36a45fe58b71da87984e38573ea442f5524ebc729a3d8e17c9f7aa088d1",
+  "start": "1950-01-03",
+  "end": "2026-06-30",
+  "closes": 19244,
+  "description": "S&P 500 price index, daily closes from Yahoo Finance (^GSPC), 1950 to 30 Jun 2026"
+ }
+}

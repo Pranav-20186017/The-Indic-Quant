@@ -104,8 +104,9 @@ def rolling_vol(r: pd.Series, window: int = 21) -> pd.Series:
 
 
 def rescaled(r, window: int = 21) -> pd.Series:
-    """Each day divided by the σ of the `window` days before it. The shift(1) keeps a day out of its own σ."""
-    x = pd.Series(np.asarray(r, dtype=float))
+    """Each day divided by the σ of the `window` days before it. The shift(1) keeps a day out of its own σ.
+    A Series keeps its dates; an array gets a plain 0, 1, 2 ... index."""
+    x = r.astype(float) if isinstance(r, pd.Series) else pd.Series(np.asarray(r, dtype=float))
     return (x / x.rolling(window).std().shift(1)).dropna()
 
 
@@ -116,8 +117,8 @@ def rescaled_kurtosis(r, window: int = 21) -> float:
 def shuffle_test(r, stat=rescaled_kurtosis, n_perm: int = 1000, seed: int = 1) -> dict:
     """Compare a statistic of the real day order with the same days in random orders.
 
-    Null hypothesis: the order of the days does not matter (the returns are exchangeable). p_lower is the share of
-    random orders with a value at or below the real one, with the usual +1 correction.
+    Null hypothesis: the order of the days does not matter (the returns are exchangeable). p_lower (p_upper) is the
+    share of random orders with a value at or below (at or above) the real one, with the usual +1 correction.
     """
     a = np.asarray(r, dtype=float)
     rng = np.random.default_rng(seed)
@@ -125,7 +126,19 @@ def shuffle_test(r, stat=rescaled_kurtosis, n_perm: int = 1000, seed: int = 1) -
     sims = np.array([stat(rng.permutation(a)) for _ in range(n_perm)])
     return {"real": real, "n_perm": n_perm, "seed": seed, "median": float(np.median(sims)),
             "p05": float(np.quantile(sims, 0.05)), "p95": float(np.quantile(sims, 0.95)), "min": float(sims.min()),
-            "max": float(sims.max()), "p_lower": float((1 + (sims <= real).sum()) / (n_perm + 1))}
+            "max": float(sims.max()), "p_lower": float((1 + (sims <= real).sum()) / (n_perm + 1)),
+            "p_upper": float((1 + (sims >= real).sum()) / (n_perm + 1))}
+
+
+def calendar_kurtosis(index: pd.DatetimeIndex, rule: str = "ME"):
+    """A statistic for shuffle_test: the excess kurtosis of calendar sums (weeks: "W-FRI", months: "ME") of daily
+    returns put on these dates. The dates stay fixed; only the order of the returns changes."""
+    grp = pd.Series(0.0, index=index).resample(rule).sum(min_count=1)
+    codes = np.searchsorted(grp.index.values, index.values)        # the period of each day
+    def stat(values):
+        sums = np.bincount(codes, weights=np.asarray(values, dtype=float), minlength=len(grp))
+        return float(stats.kurtosis(sums[np.bincount(codes, minlength=len(grp)) > 0]))
+    return stat
 
 
 # ---- Ch 4: a mix of two normal distributions -----------------------------------------------------------------------
@@ -206,6 +219,29 @@ def garch_z_past_only(r: pd.Series, date, dist: str = "t") -> dict:
     return {"z": (100 * float(r[d]) - mu) / s, "sigma_pct": s, **{f"param_{k}": v for k, v in garch_params(res).items()}}
 
 
+def t_tail(k: float, nu: float) -> float:
+    """P(|ε| > k) for a Student t with ν degrees of freedom, scaled to variance 1 (the GARCH-t innovation)."""
+    return float(2 * stats.t.sf(k * math.sqrt(nu / (nu - 2)), nu))
+
+
+def reclassify(z: pd.Series, u: pd.Series, k: float = 5.0) -> dict:
+    """Days beyond ±k with one σ for all days (z), and with each day's own GARCH σ (u), over every day.
+
+    Both masks use the unrounded values. "retained" are beyond k both times, "dropped" only with one σ, "new" only
+    with GARCH σ.
+    """
+    if not u.index.equals(z.index) or not np.isfinite(u.to_numpy()).all():
+        raise ValueError("the GARCH residuals must cover the same days as z, with finite values")
+    fixed, adjusted = z.abs() > k, u.abs() > k
+    dates = lambda m: [f"{d:%Y-%m-%d}" for d in z.index[m.to_numpy()]]
+    return {"k": k, "n": len(z), "fixed": int(fixed.sum()), "adjusted": int(adjusted.sum()),
+            "retained": int((fixed & adjusted).sum()), "dropped": int((fixed & ~adjusted).sum()),
+            "new": int((~fixed & adjusted).sum()), "retained_dates": dates(fixed & adjusted),
+            "dropped_dates": dates(fixed & ~adjusted), "new_dates": dates(~fixed & adjusted),
+            "days": [{"date": f"{d:%Y-%m-%d}", "z_one_sigma": float(z[d]), "z_garch": float(u[d])}
+                     for d in z.index[(fixed | adjusted).to_numpy()]]}
+
+
 def ljung_box(x, lags=(5, 10, 20)) -> list[dict]:
     """Ljung-Box Q test for autocorrelation up to each lag. A small p means that dependence is left."""
     a = np.asarray(x, dtype=float)
@@ -234,7 +270,8 @@ def block_sums(r: pd.Series, k: int) -> np.ndarray:
 
 def aggregation(r: pd.Series) -> dict:
     """Excess kurtosis of daily, calendar-week and calendar-month returns, and of fixed blocks of 5, 21, 63 and 252
-    trading days. Calendar months have 19 to 23 trading days, so they mix two things: time and the number of days."""
+    trading days. Calendar months hold different numbers of trading days (horizon_tails reports the range), so they
+    mix two things: time and the number of days."""
     out = {"calendar": {}, "blocks": {}}
     for name, rule in (("daily", None), ("weekly", "W-FRI"), ("monthly", "ME")):
         x = r if rule is None else calendar_sums(r, rule)
@@ -246,6 +283,21 @@ def aggregation(r: pd.Series) -> dict:
         ks = np.array([stats.kurtosis(block_sums(a[o:], k)) for o in range(k)])
         out["blocks"][str(k)] = {"n": len(a) // k, "median": float(np.median(ks)), "min": float(ks.min()),
                                  "max": float(ks.max()), "start_0": float(ks[0])}
+    return out
+
+
+def horizon_tails(r: pd.Series, k: float = 3.0) -> dict:
+    """At each calendar horizon: the share of periods beyond ±kσ (each horizon's own mean and σ), the largest |z|, and
+    for months the fewest and most trading days in one month. Lower kurtosis does not mean a normal tail."""
+    out = {"normal_share_pct": normal_tail(k) * 100}
+    for name, rule in (("daily", None), ("weekly", "W-FRI"), ("monthly", "ME")):
+        x = r if rule is None else calendar_sums(r, rule)
+        zz = (x - x.mean()) / x.std()
+        out[name] = {"n": len(x), "beyond": int((zz.abs() > k).sum()), "share_pct": float((zz.abs() > k).mean() * 100),
+                     "expected": len(x) * normal_tail(k), "max_abs_z": float(zz.abs().max())}
+    days = r.resample("ME").count()
+    days = days[days > 0]
+    out["monthly"]["days_min"], out["monthly"]["days_max"] = int(days.min()), int(days.max())
     return out
 
 
@@ -322,15 +374,45 @@ def christoffersen(hits) -> float:
     return float(stats.chi2.sf(max(lr, 0.0), 1))
 
 
+def normal_simple_es_pct(mu: float, sigma: float, q: float) -> float:
+    """Expected Shortfall as a simple loss in percent, when the log return is normal(mu, sigma) (decimals).
+
+    ES = E[1 − e^R | R < VaR quantile]. The truncated lognormal mean gives
+    E[e^R | R < mu + sigma·a] = e^(mu + sigma²/2) · Φ(a − sigma) / p, with p = 1 − q and a = Φ⁻¹(p).
+    Note: 1 − e^E[R | tail] is a different, slightly larger number (Jensen); do not use it.
+    """
+    p = 1.0 - q
+    a = stats.norm.ppf(p)
+    return float(100 * (1 - math.exp(mu + 0.5 * sigma**2) * stats.norm.cdf(a - sigma) / p))
+
+
 def var_in_sample(r: pd.Series, q: float) -> dict:
     """Normal VaR with one mean and one σ for all days. This is an in-sample coverage check, not a forecast:
-    the mean and σ use days that come after each breach."""
+    the mean and σ use days that come after each breach. Losses are simple returns, in percent.
+
+    es_normal_pct: the normal model's Expected Shortfall at q. es_empirical_pct: the average simple loss of the worst
+    (1 − q) share of days (the days at or below the empirical quantile), not of the days past the normal VaR.
+    """
     mu, sd = r.mean(), r.std()
     v = -(mu + sd * stats.norm.ppf(1 - q))                  # VaR as a positive log loss
     hits = r < -v
     n = len(r)
+    loss = -np.expm1(r) * 100
+    eq = r.quantile(1 - q)
     return {"q": q, "var_pct": float(-np.expm1(-v) * 100), "breaches": int(hits.sum()), "expected": n * (1 - q),
-            "ratio": float(hits.sum() / (n * (1 - q))), "kupiec_p": kupiec(hits, q)}
+            "ratio": float(hits.sum() / (n * (1 - q))), "kupiec_p": kupiec(hits, q),
+            "empirical_var_pct": float(-np.expm1(eq) * 100), "es_normal_pct": normal_simple_es_pct(mu, sd, q),
+            "es_empirical_pct": float(loss[r <= eq].mean())}
+
+
+def adjacent_pairs(hits) -> dict:
+    """Breaches on two sessions in a row, and the chance of at least one such pair if the same number of breaches
+    fell on random sessions (1 − C(n − h + 1, h) / C(n, h)). A small-sample check next to Christoffersen."""
+    h = np.asarray(hits, dtype=bool)
+    n, x = len(h), int(h.sum())
+    pairs = int((h[1:] & h[:-1]).sum())
+    p_any = 1 - math.comb(n - x + 1, x) / math.comb(n, x) if x > 1 else 0.0
+    return {"pairs": pairs, "p_at_least_one_pair_random": float(p_any)}
 
 
 def var_backtest(r: pd.Series, q: float, start: str = "2000-01-01", window: int = 1000) -> dict:
@@ -346,6 +428,8 @@ def var_backtest(r: pd.Series, q: float, start: str = "2000-01-01", window: int 
     first_full = r.index[min(window, len(r) - 1)]            # the first day with `window` days before it
     begin = max(pd.Timestamp(start), pd.Timestamp(f"{first_full.year + 1}-01-01"))
     test = r[begin:]
+    if len(test) == 0:
+        raise ValueError(f"no test days: the data ends before {begin:%Y-%m-%d}")
     lo = 1 - q
     out = {}
     roll = r.rolling(window)
@@ -369,11 +453,19 @@ def var_backtest(r: pd.Series, q: float, start: str = "2000-01-01", window: int 
         var[f"garch_{dist}"] = pd.concat(parts)[test.index]
     n = len(test)
     for name, v in var.items():
+        if not np.isfinite(v.to_numpy()).all():
+            raise ValueError(f"{name}: a VaR forecast is missing or not finite")
         hits = (test < -v).values
         out[name] = {"breaches": int(hits.sum()), "expected": n * lo, "ratio": float(hits.sum() / (n * lo)),
-                     "kupiec_p": kupiec(hits, q), "christoffersen_p": christoffersen(hits)}
+                     "kupiec_p": kupiec(hits, q), "christoffersen_p": christoffersen(hits), **adjacent_pairs(hits),
+                     "dates": [f"{d:%Y-%m-%d}" for d in test.index[hits]]}
+    # The historical VaR at a far quantile depends on the interpolation rule (1,000 days: 0.1% is near the worst day).
+    conv = {}
+    for method in ("linear", "lower", "midpoint"):
+        hv = -roll.quantile(lo, interpolation=method).shift(1)[test.index]
+        conv[method] = int((test < -hv).sum())
     return {"q": q, "start": f"{test.index[0].date()}", "end": f"{test.index[-1].date()}", "n": n, "window": window,
-            "models": out}
+            "models": out, "historical_by_interpolation": conv}
 
 
 def mean_beyond(z: pd.Series, k: float) -> dict:
@@ -398,12 +490,14 @@ def compute_results(px: pd.Series, spx: pd.Series | None = None, quick: bool = F
     z = zscores(r)
     days = [d for d in EVENT_DAYS if pd.Timestamp(d) in r.index]
     span = (r.index[-1] - r.index[0]).days / 365.25
-    res = {"meta": {**source_meta(px), "span_years": span, **CONVENTIONS, "garch": "GARCH(1,1), constant mean, Student t"}}
+    res = {"meta": {**source_meta(px), "span_years": span, **CONVENTIONS, "garch": "GARCH(1,1), constant mean, Student t",
+                    "mode": "quick" if quick else "full"}}
     res["moments"] = moments(r)
     res["calendar_years"] = calendar_years(px) if px.index[0].year <= 1995 else None
     res["sigma_odds"] = sigma_odds()
     res["tail_counts"] = tail_counts(z)
-    res["extreme_days"] = extreme_days(r, z, top=10)
+    res["extreme_days"] = extreme_days(r, z, top=int((z.abs() > 5).sum()))      # every day beyond ±5σ
+    res["inside_1sigma_pct"] = float((z.abs() < 1).mean() * 100)
     res["autocorrelation_lag1"] = autocorrelations(r)
     vol = rolling_vol(r)
     res["rolling_vol_21d"] = {"min_pct": float(vol.min()), "max_pct": float(vol.max()), "median_pct": float(vol.median())}
@@ -418,13 +512,23 @@ def compute_results(px: pd.Series, spx: pd.Series | None = None, quick: bool = F
                       "ljung_box_resid": ljung_box(resid), "ljung_box_resid_sq": ljung_box(resid**2),
                       "resid_hill_top2.5pct": {"losses": hill(-resid.values, int(0.025 * len(resid))),
                                                "gains": hill(resid.values, int(0.025 * len(resid)))}}
+    res["reclassify_5sigma"] = reclassify(z, g.std_resid, 5.0)
+    nu = garch_params(g)["nu"]
+    res["t_benchmark"] = {"nu": nu, "p_beyond_5": t_tail(5, nu), "expected_beyond_5": len(r) * t_tail(5, nu),
+                          "p_beyond_7.5": t_tail(7.5, nu), "p_beyond_7.5_normal": normal_tail(7.5)}
     res["events"] = [{"date": d, "ret_pct": float(np.expm1(r[d]) * 100), "z_one_sigma": float(z[d]),
                       "z_garch_full_sample": float(g.std_resid[d]),
                       "z_garch_past_only": garch_z_past_only(r, d)["z"]} for d in days]
     res["aggregation"] = aggregation(r)
+    res["horizon_tails_3sigma"] = horizon_tails(r)
+    res["shuffle_monthly_kurtosis"] = shuffle_test(r, stat=calendar_kurtosis(r.index, "ME"), n_perm=100 if quick else 1000)
+    res["shuffle_weekly_kurtosis"] = shuffle_test(r, stat=calendar_kurtosis(r.index, "W-FRI"), n_perm=100 if quick else 1000)
     ks = (50, 100, 200, 400)
     res["hill"] = {side: {str(k): (hill(-r.values if side == "losses" else r.values, k) if quick
                                    else hill_bootstrap(r, k, side)) for k in ks} for side in ("losses", "gains")}
+    res["hill_range_k100_400"] = {side: {"min": min(v), "max": max(v)} for side, v in
+                                  (("losses", [hill(-r.values, k) for k in range(100, 401)]),
+                                   ("gains", [hill(r.values, k) for k in range(100, 401)]))}
     sh = max_to_sum(r.values)
     res["max_to_sum_p4"] = {"nifty": float(sh[-1]), "normal": max_to_sum_normal(len(r), sims=200 if quick else 5000)}
     res["mean_beyond"] = [mean_beyond(z, k) for k in (2, 3, 4, 5)]
@@ -452,7 +556,9 @@ def closes_sha256(px: pd.Series) -> str:
 
 def source_meta(px: pd.Series) -> dict:
     a = dict(px.attrs)
-    return {"index": a.get("index", px.name), "source": a.get("source", "unknown"), "file": a.get("file"),
+    # A file named by an environment variable is a local file: record the variable, not the local name.
+    file = {"csv": "the file in NIFTY_CSV or SPX_CSV"}.get(a.get("source"), a.get("file"))
+    return {"index": a.get("index", px.name), "source": a.get("source", "unknown"), "file": file,
             "sha256": closes_sha256(px), "file_sha256": a.get("file_sha256"), "start": f"{px.index[0].date()}",
             "end": f"{px.index[-1].date()}", "closes": len(px), "returns": len(px) - 1}
 
@@ -470,32 +576,131 @@ def clean(o):
     return o
 
 
-def save_results(results: dict, folder: str | Path = "results", publish: bool = False) -> Path:
-    """Write results/<source>_run.json. With publish=True (NSE data only), write results/published_nse.json."""
+def save_results(results: dict, folder: str | Path = "results") -> Path:
+    """Write a routine run: results/<source>_run.json (or <source>_quick.json). It never writes the published file."""
     folder = Path(folder)
     folder.mkdir(exist_ok=True)
     src = results["meta"]["source"]
-    if publish and src != "nse":
-        raise ValueError("only a run on the official NSE data can be published")
-    path = folder / ("published_nse.json" if publish else f"{src}_run.json")
+    tag = "quick" if results["meta"].get("mode") == "quick" else "run"
+    path = folder / f"{src}_{tag}.json"
     path.write_text(json.dumps(clean(results), indent=1, allow_nan=False) + "\n")
     return path
 
 
-def compare(a, b, path: str = "", tol: float = 1e-9) -> list[str]:
-    """Differences between two results trees (numbers compared to a relative tolerance)."""
+# ---- comparing two results files --------------------------------------------------------------------------------------
+# Fitted values (optimiser output) can move in the last digits between library versions. They get a looser relative
+# tolerance. Counts, dates, seeds and identifiers must agree exactly. Iteration counts are diagnostics only.
+FITTED = ("garch", "mixture", "ljung", "z_garch", "events", "kupiec", "christoffersen", "t_benchmark", "half_life",
+          "persistence", "loglik", "hill", "reclassify")
+DIAGNOSTIC = ("iterations",)
+
+
+def _tol(path: str) -> float | None:
+    if any(path.endswith(d) for d in DIAGNOSTIC):
+        return None
+    return 1e-4 if any(f in path for f in FITTED) else 1e-9
+
+
+def compare(a, b, path: str = "") -> list[str]:
+    """Every difference between two results trees: missing keys, list lengths, and values (field-specific tolerance)."""
     if isinstance(a, dict) and isinstance(b, dict):
         out = []
         for k in sorted(set(a) | set(b)):
             if k not in a or k not in b:
-                out.append(f"{path}/{k}: only in {'new' if k in a else 'published'}")
+                out.append(f"{path}/{k}: only in {'new' if k in a else 'reference'}")
             else:
-                out += compare(a[k], b[k], f"{path}/{k}", tol)
+                out += compare(a[k], b[k], f"{path}/{k}")
         return out
     if isinstance(a, list) and isinstance(b, list):
         if len(a) != len(b):
             return [f"{path}: {len(a)} items vs {len(b)}"]
-        return [d for i, (x, y) in enumerate(zip(a, b)) for d in compare(x, y, f"{path}[{i}]", tol)]
-    if isinstance(a, (int, float)) and isinstance(b, (int, float)) and not isinstance(a, bool):
-        return [] if math.isclose(a, b, rel_tol=tol, abs_tol=tol) else [f"{path}: {a} vs {b}"]
+        return [d for i, (x, y) in enumerate(zip(a, b)) for d in compare(x, y, f"{path}[{i}]")]
+    tol = _tol(path)
+    if tol is None:
+        return []
+    if isinstance(a, bool) or isinstance(b, bool) or isinstance(a, int) and isinstance(b, int):
+        return [] if a == b else [f"{path}: {a!r} vs {b!r}"]
+    if isinstance(a, (int, float)) and isinstance(b, (int, float)):
+        return [] if math.isclose(a, b, rel_tol=tol, abs_tol=tol) else [f"{path}: {a!r} vs {b!r}"]
     return [] if a == b else [f"{path}: {a!r} vs {b!r}"]
+
+
+# ---- publishing (the channel only) ----------------------------------------------------------------------------------
+REQUIRED = ("calendar_years", "tail_counts", "extreme_days", "shuffle_rescaled_kurtosis", "mixture", "garch_t",
+            "reclassify_5sigma", "events", "aggregation", "horizon_tails_3sigma", "shuffle_monthly_kurtosis", "hill",
+            "max_to_sum_p4", "var_in_sample", "var_backtest", "spx")
+
+
+def check_candidate(res: dict, manifest: dict) -> list[str]:
+    """Reasons why a results tree must not be published. An empty list means it can be published."""
+    bad = []
+    m = res["meta"]
+    if m.get("mode") != "full":
+        bad.append("not a full run")
+    if m.get("source") != "nse":
+        bad.append(f"Nifty source is {m.get('source')!r}, not the NSE file")
+    want = manifest["nifty"]
+    for key in ("sha256", "start", "end", "closes"):
+        if m.get(key) != want[key]:
+            bad.append(f"Nifty {key}: {m.get(key)!r}, manifest {want[key]!r}")
+    spx = (res.get("spx") or {}).get("meta", {})
+    for key in ("sha256", "start", "end", "closes"):
+        if spx.get(key) != manifest["spx"][key]:
+            bad.append(f"S&P 500 {key}: {spx.get(key)!r}, manifest {manifest['spx'][key]!r}")
+    for key in REQUIRED:
+        if res.get(key) in (None, [], {}):
+            bad.append(f"section {key} is empty")
+    if not res.get("mixture", {}).get("converged"):
+        bad.append("the EM fit did not converge")
+
+    def nonfinite(o, path=""):
+        if isinstance(o, dict):
+            return [x for k, v in o.items() for x in nonfinite(v, f"{path}/{k}")]
+        if isinstance(o, list):
+            return [x for i, v in enumerate(o) for x in nonfinite(v, f"{path}[{i}]")]
+        return [path] if isinstance(o, float) and not math.isfinite(o) else []
+    bad += [f"not finite: {p}" for p in nonfinite(res)]
+    return bad
+
+
+def publish(folder: str | Path = "results", yes: bool = False) -> int:
+    """Compute a full run on the approved inputs, write results/candidate_nse.json, show every difference from the
+    published file, and replace the published file (in one atomic step) only with yes=True and no problems.
+
+    results/inputs.json is the manifest of approved inputs (hashes, dates, counts). Change it by hand, on purpose,
+    when the channel approves new data.
+    """
+    import os
+    from nifty_data import load_nifty_closes, load_spx_closes
+    folder = Path(folder)
+    manifest = json.loads((folder / "inputs.json").read_text())
+    pub = folder / "published_nse.json"
+    reference = json.loads(pub.read_text()) if pub.exists() else None      # read before anything is written
+    res = clean(compute_results(load_nifty_closes(), load_spx_closes()))
+    cand = folder / "candidate_nse.json"
+    cand.write_text(json.dumps(res, indent=1, allow_nan=False) + "\n")
+    print("wrote", cand)
+    bad = check_candidate(res, manifest)
+    for b in bad:
+        print("BLOCKED:", b)
+    diff = compare(res, reference) if reference else ["no published file yet"]
+    print(f"{len(diff)} differences from {pub.name}:")
+    for d in diff:
+        print("  ", d)
+    if bad:
+        return 1
+    if not yes:
+        print("Not published. Read the differences, then run again with --yes.")
+        return 0
+    tmp = folder / ".published_nse.json.tmp"
+    tmp.write_text(cand.read_text())
+    os.replace(tmp, pub)
+    print("published", pub)
+    return 0
+
+
+if __name__ == "__main__":
+    import sys
+    if sys.argv[1:2] != ["publish"]:
+        sys.exit("usage: python fat_tails.py publish [--yes]")
+    sys.exit(publish(yes="--yes" in sys.argv))

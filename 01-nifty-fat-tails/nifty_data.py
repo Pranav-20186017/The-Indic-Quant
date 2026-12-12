@@ -77,11 +77,20 @@ def longest_gaps(s: pd.Series, n: int = 3) -> pd.Series:
 
 
 def _yahoo(ticker, start, end) -> pd.Series:
+    """Daily closes from Yahoo Finance. Rows with no prices at all (no session) are removed; a row with prices but no
+    close stops the load, as in the CSV reader."""
     import yfinance as yf  # the fallback source needs this package only
     df = yf.download(ticker, start=start, end=pd.Timestamp(end) + pd.Timedelta(days=1), auto_adjust=False, progress=False)
-    s = df["Close"].squeeze().dropna().astype(float)
-    s.index = pd.DatetimeIndex(s.index).tz_localize(None)
-    s.name = "close"
+    if df is None or df.empty:
+        raise ValueError(f"{ticker}: Yahoo Finance returned no data")
+    if isinstance(df.columns, pd.MultiIndex):        # newer yfinance: columns are (field, ticker)
+        df = df.xs(ticker, axis=1, level=-1) if ticker in df.columns.get_level_values(-1) else df.droplevel(-1, axis=1)
+    df = df.loc[~df.isna().all(axis=1)]
+    close = df["Close"]
+    if close.isna().any():
+        raise ValueError(f"{ticker}: {int(close.isna().sum())} sessions have prices but no close, "
+                         f"first on {close.index[close.isna()][0]:%Y-%m-%d}")
+    s = pd.Series(close.to_numpy(dtype=float), index=pd.DatetimeIndex(close.index).tz_localize(None), name="close")
     check_closes(s, ticker)
     s.attrs.update(file=None, file_sha256=None)
     return s
@@ -89,12 +98,27 @@ def _yahoo(ticker, start, end) -> pd.Series:
 
 def _cut(s: pd.Series, start, end, **attrs) -> pd.Series:
     out = s[start:end].copy()
+    if len(out) < 2:
+        raise ValueError(f"fewer than 2 closes between {start} and {end}")
     out.attrs = {**s.attrs, **attrs}
     return out
 
 
+def _env_csv(var: str) -> Path | None:
+    p = os.environ.get(var)
+    if p and not Path(p).exists():
+        raise FileNotFoundError(f"{var} is set, but {p} does not exist")
+    return Path(p) if p else None
+
+
 def load_nifty_closes(start="1995-11-03", end="2026-06-30") -> pd.Series:
-    for p, src in [(HERE / "nifty50.csv", "nse"), (os.environ.get("NIFTY_CSV"), "csv")]:
+    """The first available source wins: nifty50.csv here, then NIFTY_CSV, then Yahoo Finance.
+    source "nse" means only "the file nifty50.csv in this folder". The results file adds a hash of the closes, and
+    publishing checks that hash against results/inputs.json."""
+    local, env = HERE / "nifty50.csv", _env_csv("NIFTY_CSV")
+    if local.exists() and env:
+        print(f"Both nifty50.csv and NIFTY_CSV ({env.name}) exist: nifty50.csv is used.")
+    for p, src in [(local, "nse"), (env, "csv")]:
         if p and Path(p).exists():
             s = read_closes(p)
             print(f"Nifty 50 from {Path(p).name}")
@@ -106,8 +130,8 @@ def load_nifty_closes(start="1995-11-03", end="2026-06-30") -> pd.Series:
 
 
 def load_spx_closes(start="1950-01-01", end="2026-06-30") -> pd.Series:
-    p = os.environ.get("SPX_CSV")
-    if p and Path(p).exists():
+    p = _env_csv("SPX_CSV")
+    if p:
         s, src = read_closes(p), "csv"
     else:
         s, src = _yahoo("^GSPC", start, end), "yahoo"

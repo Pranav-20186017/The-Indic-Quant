@@ -133,9 +133,140 @@ def test_results_json_has_no_nan(tmp_path):
     assert back["x"] is None and back["y"] is None
 
 
-def test_only_nse_can_be_published(tmp_path):
+def test_a_routine_run_never_writes_the_published_file(tmp_path):
+    (tmp_path / "published_nse.json").write_text("{}")
+    for mode, name in (("full", "nse_run.json"), ("quick", "nse_quick.json")):
+        assert ft.save_results({"meta": {"source": "nse", "mode": mode}}, tmp_path).name == name
+    assert (tmp_path / "published_nse.json").read_text() == "{}"
+
+
+def test_publish_guard_blocks_bad_candidates():
+    manifest = {"nifty": {"sha256": "a", "start": "s", "end": "e", "closes": 3},
+                "spx": {"sha256": "b", "start": "s", "end": "e", "closes": 3}}
+    good_meta = {"mode": "full", "source": "nse", "sha256": "a", "start": "s", "end": "e", "closes": 3}
+    res = {k: {"x": 1} for k in ft.REQUIRED}
+    res["mixture"] = {"converged": True}
+    res["spx"] = {"meta": {"sha256": "b", "start": "s", "end": "e", "closes": 3}}
+    assert ft.check_candidate({**res, "meta": good_meta}, manifest) == []
+    for change, why in [({"mode": "quick"}, "full"), ({"source": "nse_local_copy"}, "source"),
+                        ({"sha256": "other"}, "sha256"), ({"closes": 2}, "closes")]:
+        bad = ft.check_candidate({**res, "meta": {**good_meta, **change}}, manifest)
+        assert any(why in b for b in bad), (change, bad)
+    assert ft.check_candidate({**res, "meta": good_meta, "var_backtest": None}, manifest)
+    assert ft.check_candidate({**res, "meta": good_meta, "x": float("nan")}, manifest)
+
+
+# ---- review of 2026-12-12: corrected ES, forecasts that use only the past, guards -------------------------------
+@pytest.mark.parametrize("mu, sigma, q", [(0.0004, 0.0142, 0.99), (0.0004, 0.0142, 0.999), (0.001, 0.08, 0.99)])
+def test_normal_simple_es_matches_numerical_integration(mu, sigma, q):
+    from scipy import integrate
+    p = 1 - q
+    cut = mu + sigma * stats.norm.ppf(p)
+    val, _ = integrate.quad(lambda x: (1 - math.exp(x)) * stats.norm.pdf(x, mu, sigma), mu - 40 * sigma, cut)
+    assert ft.normal_simple_es_pct(mu, sigma, q) == pytest.approx(100 * val / p, rel=1e-7)
+    # the old formula (1 − e^(conditional mean log return)) is visibly wrong at high volatility
+    old = -math.expm1(mu - sigma * stats.norm.pdf(stats.norm.ppf(p)) / p) * 100
+    if sigma > 0.05:
+        assert abs(old - 100 * val / p) > 0.01                # visible at two decimals
+
+
+def _toy_returns(n=2600, seed=9):
+    rng = np.random.default_rng(seed)
+    idx = pd.bdate_range("2000-01-03", periods=n)
+    h, out = 1e-4, []
+    for e in rng.standard_t(6, n) * math.sqrt(4 / 6):
+        x = math.sqrt(h) * e
+        out.append(x)
+        h = 2e-6 + 0.08 * x**2 + 0.9 * h
+    return pd.Series(out, index=idx)
+
+
+def test_var_backtest_uses_only_the_past():
+    r = _toy_returns()
+    a = ft.var_backtest(r, 0.99, start="2004-01-01", window=500)
+    changed = r.copy()
+    changed.iloc[-50:] *= 5                                     # change the future only
+    b = ft.var_backtest(changed, 0.99, start="2004-01-01", window=500)
+    cut = changed.index[-50]
+    for m in a["models"]:
+        early_a = [d for d in a["models"][m]["dates"] if pd.Timestamp(d) < cut]
+        early_b = [d for d in b["models"][m]["dates"] if pd.Timestamp(d) < cut]
+        assert early_a == early_b, m
+
+
+def test_past_only_z_ignores_later_days():
+    r = _toy_returns()
+    d = r.index[2000]
+    later = r.copy()
+    later.iloc[2001:] = later.iloc[2001:] * 3
+    assert ft.garch_z_past_only(r, d)["z"] == pytest.approx(ft.garch_z_past_only(later, d)["z"], rel=1e-9)
+
+
+def test_fixed_parameter_garch_matches_an_explicit_recursion():
+    from arch import arch_model
+    r = _toy_returns(800) * 100
+    params = pd.Series({"mu": 0.01, "omega": 0.02, "alpha[1]": 0.08, "beta[1]": 0.9, "nu": 6.0})
+    fixed = arch_model(r, vol="GARCH", p=1, q=1, dist="t").fix(params)
+    e = (r - 0.01).to_numpy()
+    h = np.empty(len(e))
+    h[0] = fixed.conditional_volatility.iloc[0] ** 2                 # same start value
+    for t in range(1, len(e)):
+        h[t] = 0.02 + 0.08 * e[t - 1] ** 2 + 0.9 * h[t - 1]
+    assert np.allclose(np.sqrt(h), fixed.conditional_volatility.to_numpy(), rtol=1e-10)
+
+
+def test_var_backtest_raises_on_an_empty_test_window():
+    with pytest.raises(ValueError, match="no test days"):
+        ft.var_backtest(_toy_returns(300), 0.99, start="2030-01-01", window=100)
+
+
+def test_short_history_is_rejected(tmp_path):
+    from nifty_data import _cut
+    s = read_closes(write(tmp_path, "Date,Close\n2020-03-20,1000\n2020-03-23,1100\n"))
+    with pytest.raises(ValueError, match="fewer than 2"):
+        _cut(s, "2020-03-21", "2020-03-25")
+
+
+def test_adjacent_pairs():
+    h = np.zeros(6586, bool)
+    h[[10, 11, 500, 900, 1500, 2500, 4000, 6000]] = True       # 8 breaches, one adjacent pair
+    out = ft.adjacent_pairs(h)
+    assert out["pairs"] == 1
+    assert out["p_at_least_one_pair_random"] == pytest.approx(1 - math.comb(6579, 8) / math.comb(6586, 8))
+
+
+def test_reclassify_counts_and_dates():
+    idx = pd.bdate_range("2020-01-01", periods=5)
+    z = pd.Series([6.0, -5.5, 1.0, 0.0, 2.0], index=idx)
+    u = pd.Series([5.2, -3.0, 5.1, 0.0, 2.0], index=idx)
+    out = ft.reclassify(z, u)
+    assert (out["fixed"], out["adjusted"], out["retained"], out["dropped"], out["new"]) == (2, 2, 1, 1, 1)
+    assert out["new_dates"] == [f"{idx[2]:%Y-%m-%d}"]
     with pytest.raises(ValueError):
-        ft.save_results({"meta": {"source": "yahoo"}}, tmp_path, publish=True)
+        ft.reclassify(z, u.iloc[:4])
+
+
+def test_calendar_kurtosis_matches_resample():
+    r = _toy_returns(1000)
+    stat = ft.calendar_kurtosis(r.index, "ME")
+    assert stat(r.values) == pytest.approx(stats.kurtosis(ft.calendar_sums(r, "ME")), rel=1e-12)
+
+
+# ---- the reviewed NSE series (skipped when nifty50.csv is not in this folder) -----------------------------------
+NSE = Path(__file__).resolve().parents[1] / "nifty50.csv"
+
+
+@pytest.mark.skipif(not NSE.exists(), reason="needs nifty50.csv from NSE Indices")
+def test_reviewed_nse_series():
+    from nifty_data import load_nifty_closes
+    px = load_nifty_closes()
+    assert ft.closes_sha256(px) == "226392d21c55151203fc036a824a1338109eb033b489819a4694c042d4f1b195"
+    r = ft.log_returns(px)
+    z = ft.zscores(r)
+    out = ft.reclassify(z, ft.fit_garch(r, "t").std_resid)
+    assert (out["n"], out["fixed"], out["adjusted"], out["retained"]) == (7623, 18, 9, 6)
+    assert out["new_dates"] == ["2001-09-12", "2015-08-24", "2024-06-04"]
+    assert [t["observed"] for t in ft.tail_counts(z)] == [116, 45, 18, 8]
 
 
 def test_compare_finds_differences():
