@@ -1,0 +1,143 @@
+"""Tests for the loader and the statistics. They need no market data:  python -m pytest tests"""
+import json
+import math
+import sys
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import pytest
+from scipy import stats
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import fat_tails as ft  # noqa: E402
+from nifty_data import read_closes  # noqa: E402
+
+
+def write(tmp_path, text):
+    p = tmp_path / "x.csv"
+    p.write_text(text)
+    return p
+
+
+# ---- loader -----------------------------------------------------------------------------------------------------------
+def test_thousands_separator_is_read_not_dropped(tmp_path):
+    # A dropped "1,100" would join two 10% days into one 21% day.
+    s = read_closes(write(tmp_path, 'Date,Close\n2020-03-20,1000\n2020-03-23,"1,100"\n2020-03-24,1210\n'))
+    assert list(s) == [1000, 1100, 1210]
+    assert np.allclose(np.expm1(ft.log_returns(s)), [0.1, 0.1])
+
+
+@pytest.mark.parametrize("rows, msg", [
+    ("2020-03-20,1000\n2020-03-23,abc\n", "not numbers"),
+    ("2020-03-20,1000\n2020-03-23,\n", "not numbers"),
+    ("2020-03-20,1000\n2020-03-20,1001\n", "duplicate"),
+    ("2020-03-20,1000\n2020-03-23,0\n", "zero or negative"),
+    ("2020-03-20,1000\n2020-03-23,-5\n", "zero or negative"),
+    ("2020-03-20,1000\nnot a date,1001\n", "not valid"),
+])
+def test_bad_rows_raise(tmp_path, rows, msg):
+    with pytest.raises(ValueError, match=msg):
+        read_closes(write(tmp_path, "Date,Close\n" + rows))
+
+
+def test_nse_style_dates_and_columns(tmp_path):
+    s = read_closes(write(tmp_path, 'Date ,Open,Close \n03-Nov-1995,,"1,000.50"\n06 Nov 1995,,1001\n'))
+    assert s.index[0] == pd.Timestamp("1995-11-03") and s.iloc[0] == 1000.5
+    assert len(s.attrs["file_sha256"]) == 64
+
+
+def test_closes_hash_ignores_the_file_layout(tmp_path):
+    a = read_closes(write(tmp_path, "Date,Close\n2020-03-20,1000\n2020-03-23,1100.5\n"))
+    p = tmp_path / "y.csv"
+    p.write_text('Date,Open,Close\n20-Mar-2020,,"1,000.00"\n23-Mar-2020,,"1,100.50"\n')
+    b = read_closes(p)
+    assert a.attrs["file_sha256"] != b.attrs["file_sha256"]
+    assert ft.closes_sha256(a) == ft.closes_sha256(b)
+
+
+def test_rows_are_sorted(tmp_path):
+    s = read_closes(write(tmp_path, "Date,Close\n2020-03-24,3\n2020-03-20,1\n2020-03-23,2\n"))
+    assert list(s) == [1, 2, 3]
+
+
+# ---- statistics -------------------------------------------------------------------------------------------------------
+def test_average_z4_agrees_with_kurtosis():
+    r = pd.Series(np.random.default_rng(0).standard_t(4, 5000))
+    m = ft.moments(r)
+    pop = (r - r.mean()) / r.std(ddof=0)
+    assert math.isclose(m["average_z4"], float((pop**4).mean()), rel_tol=1e-9)
+
+
+def test_em_recovers_a_known_mixture():
+    rng = np.random.default_rng(2)
+    n = 7623
+    calm = rng.random(n) < 0.82
+    x = np.where(calm, 0.0092, 0.0269) * rng.standard_normal(n)
+    fit = ft.fit_two_normals(x)
+    assert fit["converged"]
+    assert abs(fit["w_calm"] - 0.82) < 0.03
+    assert abs(fit["sd_calm"] - 0.0092) < 0.0005 and abs(fit["sd_storm"] - 0.0269) < 0.0015
+
+
+def test_mixture_kurtosis_formula():
+    w, s1, s2 = 0.8, 1.0, 3.0
+    rng = np.random.default_rng(3)
+    x = np.where(rng.random(2_000_000) < w, s1, s2) * rng.standard_normal(2_000_000)
+    assert abs(ft.mixture_stats(w, s1, s2)["excess_kurtosis"] - stats.kurtosis(x)) < 0.1
+
+
+def test_hill_on_a_pareto_tail():
+    x = np.random.default_rng(4).pareto(3.0, 200_000) + 1      # tail exponent 3
+    assert abs(ft.hill(x, 2000) - 3.0) < 0.15
+
+
+def test_block_sums_drop_the_last_incomplete_block():
+    assert list(ft.block_sums(np.arange(10.0), 3)) == [3.0, 12.0, 21.0]
+
+
+def test_kupiec_and_christoffersen():
+    even = np.zeros(10_000, bool)
+    even[::100] = True                                          # exactly 1%
+    assert ft.kupiec(even, 0.99) > 0.99
+    iid = np.random.default_rng(8).random(10_000) < 0.01        # 1%, independent days
+    assert ft.christoffersen(iid) > 0.05
+    clustered = np.zeros(10_000, bool)
+    clustered[:100] = True                                      # 1%, all in one run
+    assert ft.christoffersen(clustered) < 1e-6
+
+
+def test_ljung_box_matches_statsmodels():
+    sm = pytest.importorskip("statsmodels.stats.diagnostic")
+    x = np.random.default_rng(5).standard_normal(3000)
+    ours = [t["Q"] for t in ft.ljung_box(x, (5, 10))]
+    theirs = sm.acorr_ljungbox(x, lags=[5, 10], return_df=True)["lb_stat"].tolist()
+    assert np.allclose(ours, theirs)
+
+
+def test_shuffle_test_p_value_floor():
+    r = np.random.default_rng(6).standard_normal(500)
+    out = ft.shuffle_test(r, stat=lambda a: -1e9 if a is r else 0.0, n_perm=99)   # real is below every shuffle
+    assert out["p_lower"] == pytest.approx(1 / 100)
+
+
+# ---- results files ----------------------------------------------------------------------------------------------------
+def test_results_json_has_no_nan(tmp_path):
+    z = pd.Series(np.random.default_rng(7).standard_normal(1000))
+    empty = ft.mean_beyond(z, 6)                                # no day beyond 6σ
+    assert empty["mean"] is None
+    res = {"meta": {"source": "yahoo"}, "x": float("nan"), "y": np.float64(np.inf), "t": empty}
+    path = ft.save_results(res, tmp_path)
+    assert path.name == "yahoo_run.json"
+    back = json.loads(path.read_text())
+    assert back["x"] is None and back["y"] is None
+
+
+def test_only_nse_can_be_published(tmp_path):
+    with pytest.raises(ValueError):
+        ft.save_results({"meta": {"source": "yahoo"}}, tmp_path, publish=True)
+
+
+def test_compare_finds_differences():
+    assert ft.compare({"a": 1.0, "b": [1, 2]}, {"a": 1.0, "b": [1, 2]}) == []
+    assert ft.compare({"a": 1.0}, {"a": 1.1}) == ["/a: 1.0 vs 1.1"]
