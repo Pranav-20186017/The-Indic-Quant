@@ -14,6 +14,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import numbers
 from pathlib import Path
 
 import numpy as np
@@ -96,6 +97,23 @@ def autocorrelations(r: pd.Series, lag: int = 1) -> dict:
     """returns: linear autocorrelation. signs: direction only (up or down). abs: size only."""
     return {"returns": float(r.autocorr(lag)), "signs": float(np.sign(r).autocorr(lag)),
             "abs": float(r.abs().autocorr(lag))}
+
+
+def acf_curve(r: pd.Series, lags=range(1, 101)) -> dict:
+    """Autocorrelation of the returns and of their sizes at each lag (Ch 3 chart)."""
+    return {"lags": list(lags), "returns": [float(r.autocorr(k)) for k in lags],
+            "abs": [float(r.abs().autocorr(k)) for k in lags]}
+
+
+def one_day(r: pd.Series) -> dict:
+    """The day with the largest (r − mean)⁴: its share of the sum, the top-10 share, and the excess kurtosis without
+    that day. Used for the Nifty (Ch 2, 7) and the S&P 500 (Ch 7)."""
+    d4 = (r - r.mean()) ** 4
+    top = d4.sort_values(ascending=False)
+    i = top.index[0]
+    return {"date": f"{i:%Y-%m-%d}", "ret_pct": float(np.expm1(r[i]) * 100), "share_pct": float(top.iloc[0] / d4.sum() * 100),
+            "top10_share_pct": float(top.iloc[:10].sum() / d4.sum() * 100),
+            "kurt_without": float(stats.kurtosis(r.drop(i)))}
 
 
 def rolling_vol(r: pd.Series, window: int = 21) -> pd.Series:
@@ -301,6 +319,12 @@ def horizon_tails(r: pd.Series, k: float = 3.0) -> dict:
     return out
 
 
+def hill_curve(r: pd.Series, ks=range(20, 801, 10)) -> dict:
+    """Hill α against k for losses and gains (the Ch 7 chart)."""
+    return {side: {"k": list(ks), "alpha": [hill(v, k) for k in ks]}
+            for side, v in (("losses", -r.values), ("gains", r.values))}
+
+
 # ---- Ch 7: tail exponents and Taleb's maximum-to-sum test ----------------------------------------------------------
 def hill(x, k: int) -> float:
     """Hill estimate of the tail exponent α from the k largest positive values of x."""
@@ -499,6 +523,8 @@ def compute_results(px: pd.Series, spx: pd.Series | None = None, quick: bool = F
     res["extreme_days"] = extreme_days(r, z, top=int((z.abs() > 5).sum()))      # every day beyond ±5σ
     res["inside_1sigma_pct"] = float((z.abs() < 1).mean() * 100)
     res["autocorrelation_lag1"] = autocorrelations(r)
+    res["acf_curve"] = acf_curve(r)
+    res["one_day"] = one_day(r)
     vol = rolling_vol(r)
     res["rolling_vol_21d"] = {"min_pct": float(vol.min()), "max_pct": float(vol.max()), "median_pct": float(vol.median())}
     res["rescaled_kurtosis_21d"] = rescaled_kurtosis(r)
@@ -518,7 +544,9 @@ def compute_results(px: pd.Series, spx: pd.Series | None = None, quick: bool = F
                           "p_beyond_7.5": t_tail(7.5, nu), "p_beyond_7.5_normal": normal_tail(7.5)}
     res["events"] = [{"date": d, "ret_pct": float(np.expm1(r[d]) * 100), "z_one_sigma": float(z[d]),
                       "z_garch_full_sample": float(g.std_resid[d]),
-                      "z_garch_past_only": garch_z_past_only(r, d)["z"]} for d in days]
+                      "z_garch_past_only": garch_z_past_only(r, d)["z"],
+                      "cond_vol_pct": float(g.conditional_volatility[d])} for d in days]
+    res["hill_curve"] = hill_curve(r)
     res["aggregation"] = aggregation(r)
     res["horizon_tails_3sigma"] = horizon_tails(r)
     res["shuffle_monthly_kurtosis"] = shuffle_test(r, stat=calendar_kurtosis(r.index, "ME"), n_perm=100 if quick else 1000)
@@ -538,6 +566,7 @@ def compute_results(px: pd.Series, spx: pd.Series | None = None, quick: bool = F
         rs = log_returns(spx)
         same = rs[r.index[0]: r.index[-1]]
         res["spx"] = {"meta": source_meta(spx), "moments": moments(rs), "max_to_sum_p4": float(max_to_sum(rs.values)[-1]),
+                      "one_day": one_day(rs),
                       "hill": {side: {str(k): hill(-rs.values if side == "losses" else rs.values, k) for k in ks}
                                for side in ("losses", "gains")},
                       "same_window": {"start": f"{same.index[0].date()}", "end": f"{same.index[-1].date()}",
@@ -560,7 +589,8 @@ def source_meta(px: pd.Series) -> dict:
     file = {"csv": "the file in NIFTY_CSV or SPX_CSV"}.get(a.get("source"), a.get("file"))
     return {"index": a.get("index", px.name), "source": a.get("source", "unknown"), "file": file,
             "sha256": closes_sha256(px), "file_sha256": a.get("file_sha256"), "start": f"{px.index[0].date()}",
-            "end": f"{px.index[-1].date()}", "closes": len(px), "returns": len(px) - 1}
+            "end": f"{px.index[-1].date()}", "closes": len(px), "returns": len(px) - 1,
+            "first_return": f"{px.index[1].date()}"}
 
 
 def clean(o):
@@ -626,7 +656,7 @@ def compare(a, b, path: str = "") -> list[str]:
 
 
 # ---- publishing (the channel only) ----------------------------------------------------------------------------------
-REQUIRED = ("calendar_years", "tail_counts", "extreme_days", "shuffle_rescaled_kurtosis", "mixture", "garch_t",
+REQUIRED = ("acf_curve", "one_day", "hill_curve", "calendar_years", "tail_counts", "extreme_days", "shuffle_rescaled_kurtosis", "mixture", "garch_t",
             "reclassify_5sigma", "events", "aggregation", "horizon_tails_3sigma", "shuffle_monthly_kurtosis", "hill",
             "max_to_sum_p4", "var_in_sample", "var_backtest", "spx")
 
@@ -653,13 +683,18 @@ def check_candidate(res: dict, manifest: dict) -> list[str]:
     if not res.get("mixture", {}).get("converged"):
         bad.append("the EM fit did not converge")
 
+    # clean() turns NaN and ±inf into None, so a None is a missing or non-finite value. No published field is None.
     def nonfinite(o, path=""):
         if isinstance(o, dict):
             return [x for k, v in o.items() for x in nonfinite(v, f"{path}/{k}")]
-        if isinstance(o, list):
+        if isinstance(o, (list, tuple)):
             return [x for i, v in enumerate(o) for x in nonfinite(v, f"{path}[{i}]")]
-        return [path] if isinstance(o, float) and not math.isfinite(o) else []
-    bad += [f"not finite: {p}" for p in nonfinite(res)]
+        if o is None:
+            return [path]
+        if isinstance(o, numbers.Real) and not isinstance(o, bool) and not math.isfinite(float(o)):
+            return [path]
+        return []
+    bad += [f"missing or not finite: {p}" for p in nonfinite(res)]
     return bad
 
 
@@ -676,11 +711,13 @@ def publish(folder: str | Path = "results", yes: bool = False) -> int:
     manifest = json.loads((folder / "inputs.json").read_text())
     pub = folder / "published_nse.json"
     reference = json.loads(pub.read_text()) if pub.exists() else None      # read before anything is written
-    res = clean(compute_results(load_nifty_closes(), load_spx_closes()))
+    raw = compute_results(load_nifty_closes(), load_spx_closes())
+    res = clean(raw)
     cand = folder / "candidate_nse.json"
     cand.write_text(json.dumps(res, indent=1, allow_nan=False) + "\n")
     print("wrote", cand)
     bad = check_candidate(res, manifest)
+    bad += [b for b in check_candidate(raw, manifest) if b not in bad]       # the raw tree, before clean()
     for b in bad:
         print("BLOCKED:", b)
     diff = compare(res, reference) if reference else ["no published file yet"]

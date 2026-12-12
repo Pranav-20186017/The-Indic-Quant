@@ -154,6 +154,11 @@ def test_publish_guard_blocks_bad_candidates():
         assert any(why in b for b in bad), (change, bad)
     assert ft.check_candidate({**res, "meta": good_meta, "var_backtest": None}, manifest)
     assert ft.check_candidate({**res, "meta": good_meta, "x": float("nan")}, manifest)
+    # review of 2026-12-12 (second pass): clean() turns NaN into None; that must still block publishing
+    cleaned = ft.clean({**res, "meta": good_meta, "moments": {"sd_daily_pct": float("nan")}})
+    assert cleaned["moments"]["sd_daily_pct"] is None
+    assert any("sd_daily_pct" in b for b in ft.check_candidate(cleaned, manifest))
+    assert ft.check_candidate({**res, "meta": good_meta, "x": np.float64("inf")}, manifest)
 
 
 # ---- review of 2026-12-12: corrected ES, forecasts that use only the past, guards -------------------------------
