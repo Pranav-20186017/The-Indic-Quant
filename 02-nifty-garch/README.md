@@ -18,8 +18,15 @@ NSE closes ──> nifty_data.py (checks every row) ──> replay.py (the GARCH
   `results/episode01_published.json` is a copy of the video 01 results file. The replay reads the SHA-256 of the
   video 01 closes from it, and it checks its breach dates against the video 01 backtest.
 - The notebook is stored with its outputs, so you can read the results without running it.
+- `charts.py` holds the chart style (the channel colours) and the slider helper. It draws only; it computes no
+  result. Every number on a chart comes from `replay.py` and `teaching.py` or from a formula in the notebook.
 
 ## What the notebook shows
+Each chapter starts with the theory in equations (LaTeX), then the code that computes the result, then a chart.
+Some charts have sliders (ipywidgets). GitHub cannot run them, so it shows each of these charts with its default
+values. To move the sliders, open the notebook in Jupyter, or use the "Open in Colab" badge at the top of the
+notebook. The sliders only draw a chart again, from data that the notebook already computed or from a formula.
+
 - **The replay:** for each session from 3 Jan 2000 to 30 Jun 2026 (6,586 sessions), the model uses only earlier data.
   Each January it fits GARCH(1,1) again on all earlier returns, with normal shocks and with Student's t shocks. After
   each close it updates the variance forecast.
