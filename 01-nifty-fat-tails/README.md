@@ -15,8 +15,15 @@ NSE and S&P 500 closes ──> nifty_data.py (checks every row) ──> fat_tail
   the closes and the conventions. The video's build checks its animation data against this file. Cited figures (for
   example from papers) are not in this file; the video names their sources.
 - The notebook is stored with its outputs, so you can read the results without running it.
+- `charts.py` holds the chart style (the channel colours) and the slider helper. It draws only; it computes no
+  result. Every number on a chart comes from `fat_tails.py` or from a formula in the notebook.
 
 ## What the notebook shows
+Each chapter starts with the theory in equations (LaTeX), then the code that computes the result, then a chart.
+Some charts have sliders (ipywidgets). GitHub cannot run them, so it shows each of these charts with its default
+values. To move the sliders, open the notebook in Jupyter, or use the "Open in Colab" badge at the top of the
+notebook. The sliders only draw a chart again, from data that the notebook already computed or from a formula.
+
 - **Ch 1:** 30 calendar years of the Nifty 50, the compounded rate, the plain average and σ. The σ levels of a normal
   distribution and their waiting times.
 - **Ch 2:** daily log returns compared with a normal distribution. Since 1995, 18 days are beyond 5σ. A normal
