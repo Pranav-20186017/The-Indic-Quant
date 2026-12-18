@@ -10,6 +10,7 @@ historical, and it ends at least three months before each video is published.
 | # | Video | Folder |
 |---|---|---|
 | 01 | Fat tails in the Nifty 50 (link after publication) | [`01-nifty-fat-tails`](01-nifty-fat-tails/) |
+| 02 | How GARCH predicts volatility: the Nifty 50 experiment (link after publication) | [`02-nifty-garch`](02-nifty-garch/) |
 
 Each folder has a notebook with its outputs, a `requirements.txt` file and a README. The README tells you where the
 data comes from. This repository does not include market data. Each README tells you how to download it. Each

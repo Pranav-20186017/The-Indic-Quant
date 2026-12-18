@@ -1,0 +1,8 @@
+# NSE index data: download it yourself from niftyindices.com (see README); not redistributed here
+nifty50.csv
+*.csv
+# A local run writes results/replay_run.json and results/teaching_run.json. Only the published files are committed.
+results/*_run.json
+__pycache__/
+.pytest_cache/
+.ipynb_checkpoints/
